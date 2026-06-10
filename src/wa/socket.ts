@@ -7,6 +7,7 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 import { EventEmitter } from 'node:events';
 import { rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import QRCode from 'qrcode';
 import qrcode from 'qrcode-terminal';
 import { Boom } from '@hapi/boom';
@@ -14,8 +15,11 @@ import { env } from '../config/env.js';
 import { logger } from '../lib/logger.js';
 import { addRuntimeLog } from '../lib/runtime-log.js';
 import { handleIncomingMessage } from './handler.js';
+import { getSettings, updateSessionPhone } from '../services/settings.service.js';
 
-export type BotConnectionState = {
+export type SessionState = {
+  sessionId: string;
+  label: string;
   status: 'starting' | 'connecting' | 'open' | 'close';
   statusCode?: number;
   restartAttempt: number;
@@ -28,30 +32,70 @@ export type BotConnectionState = {
   updatedAt: string;
 };
 
-let sock: WASocket | undefined;
-let isStarting = false;
-let restartTimer: NodeJS.Timeout | undefined;
-let restartAttempt = 0;
-let connectionState: BotConnectionState = {
-  status: 'starting',
-  restartAttempt: 0,
-  updatedAt: new Date().toISOString()
+type SessionInstance = {
+  id: string;
+  label: string;
+  sock: WASocket | undefined;
+  state: SessionState;
+  isStarting: boolean;
+  restartAttempt: number;
+  restartTimer: NodeJS.Timeout | undefined;
 };
+
+const sessions = new Map<string, SessionInstance>();
 
 export const botEvents = new EventEmitter();
 
-function updateConnectionState(next: Partial<BotConnectionState>): void {
-  connectionState = {
-    ...connectionState,
+function authDir(sessionId: string): string {
+  return join(env.authDir, sessionId);
+}
+
+function makeDefaultState(sessionId: string, label: string): SessionState {
+  return {
+    sessionId,
+    label,
+    status: 'starting',
+    restartAttempt: 0,
+    updatedAt: new Date().toISOString()
+  };
+}
+
+function updateState(inst: SessionInstance, next: Partial<SessionState>): void {
+  inst.state = {
+    ...inst.state,
     ...next,
     updatedAt: new Date().toISOString()
   };
-
-  botEvents.emit('connection.update', getConnectionState());
+  botEvents.emit('connection.update', getAllSessionStates());
 }
 
-export function getConnectionState(): BotConnectionState {
-  return { ...connectionState };
+export function getAllSessionStates(): SessionState[] {
+  return Array.from(sessions.values()).map((s) => ({ ...s.state }));
+}
+
+export function getSessionState(sessionId: string): SessionState | undefined {
+  const inst = sessions.get(sessionId);
+  return inst ? { ...inst.state } : undefined;
+}
+
+export function getFirstConnectedSocket(): WASocket | undefined {
+  for (const inst of sessions.values()) {
+    if (inst.sock && inst.state.status === 'open') {
+      return inst.sock;
+    }
+  }
+  return undefined;
+}
+
+export function getSessionSocket(sessionId: string): WASocket | undefined {
+  return sessions.get(sessionId)?.sock;
+}
+
+// --- Legacy compat ---
+export function getConnectionState(): SessionState & { sessions: SessionState[] } {
+  const all = getAllSessionStates();
+  const primary = all[0] ?? makeDefaultState('default', 'Bot Utama');
+  return { ...primary, sessions: all };
 }
 
 function sleep(ms: number): Promise<void> {
@@ -62,11 +106,7 @@ function sleep(ms: number): Promise<void> {
 
 function normalizePhoneNumber(phoneNumber: string): string {
   const digits = phoneNumber.replace(/\D/g, '');
-
-  if (digits.startsWith('0')) {
-    return `62${digits.slice(1)}`;
-  }
-
+  if (digits.startsWith('0')) return `62${digits.slice(1)}`;
   return digits;
 }
 
@@ -74,46 +114,45 @@ function isValidIndonesianPhoneNumber(phoneNumber: string): boolean {
   return /^62\d{8,13}$/.test(phoneNumber);
 }
 
-export async function requestPairingCode(phoneNumber: string): Promise<string> {
+export async function requestPairingCode(
+  phoneNumber: string,
+  sessionId?: string
+): Promise<string> {
   const normalized = normalizePhoneNumber(phoneNumber);
 
-  if (!normalized) {
-    throw new Error('Nomor WhatsApp wajib diisi.');
-  }
-
+  if (!normalized) throw new Error('Nomor WhatsApp wajib diisi.');
   if (!isValidIndonesianPhoneNumber(normalized)) {
-    throw new Error('Format nomor harus nomor Indonesia dengan kode negara. Contoh: 6281234567890.');
+    throw new Error('Format nomor harus nomor Indonesia. Contoh: 6281234567890.');
   }
 
-  if (connectionState.status === 'open') {
+  const sid = sessionId ?? 'default';
+  let inst = sessions.get(sid);
+
+  if (inst && inst.state.status === 'open') {
     throw new Error('Bot sudah terhubung. Pairing code tidak diperlukan.');
   }
 
-  await resetLoginSession('Pairing code diminta, session login dibuat ulang');
-  await startWhatsAppBot();
+  await resetLoginSession(sid, 'Pairing code diminta, session direset');
+  await startSession(sid, inst?.label ?? 'Bot Utama');
   await sleep(1_500);
 
-  if (!sock) {
-    throw new Error('Socket WhatsApp belum siap. Tunggu sebentar lalu coba lagi.');
+  inst = sessions.get(sid);
+  if (!inst?.sock) {
+    throw new Error('Socket belum siap. Tunggu sebentar lalu coba lagi.');
   }
 
   let lastError: unknown;
 
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
-      const code = await sock.requestPairingCode(normalized);
-
-      addRuntimeLog('info', 'bot', 'Pairing code dibuat', { phoneNumber: normalized, attempt });
-      updateConnectionState({
-        pairingCode: code,
-        phoneNumber: normalized
-      });
-
+      const code = await inst.sock.requestPairingCode(normalized);
+      addRuntimeLog('info', 'bot', `Pairing code dibuat [${sid}]`, { phoneNumber: normalized, attempt });
+      updateState(inst, { pairingCode: code, phoneNumber: normalized });
+      await updateSessionPhone(sid, normalized);
       return code;
     } catch (error) {
       lastError = error;
-      addRuntimeLog('warn', 'bot', 'Gagal membuat pairing code, mencoba ulang', {
-        phoneNumber: normalized,
+      addRuntimeLog('warn', 'bot', `Gagal pairing code [${sid}]`, {
         attempt,
         error: error instanceof Error ? error.message : String(error)
       });
@@ -124,97 +163,175 @@ export async function requestPairingCode(phoneNumber: string): Promise<string> {
   throw lastError instanceof Error ? lastError : new Error('Gagal meminta pairing code.');
 }
 
-export async function refreshLoginQr(): Promise<BotConnectionState> {
-  if (connectionState.status === 'open') {
-    return getConnectionState();
+export async function refreshLoginQr(sessionId?: string): Promise<SessionState> {
+  const sid = sessionId ?? 'default';
+  const inst = sessions.get(sid);
+
+  if (inst && inst.state.status === 'open') {
+    return { ...inst.state };
   }
 
-  await resetLoginSession('Session login direset untuk refresh QR');
-  await startWhatsAppBot();
+  await resetLoginSession(sid, 'Session direset untuk refresh QR');
+  await startSession(sid, inst?.label ?? 'Bot Utama');
 
-  return getConnectionState();
+  const updated = sessions.get(sid);
+  return updated ? { ...updated.state } : makeDefaultState(sid, 'Bot Utama');
 }
 
-async function resetLoginSession(message: string): Promise<void> {
-  const previousSock = sock;
+export async function disconnectSession(sessionId: string): Promise<void> {
+  const inst = sessions.get(sessionId);
+  if (!inst) throw new Error(`Session ${sessionId} tidak ditemukan.`);
 
-  if (previousSock) {
-    sock = undefined;
-    previousSock.end(new Error(message));
+  clearSessionRestart(inst);
+
+  if (inst.sock) {
+    const previousSock = inst.sock;
+    inst.sock = undefined;
+    previousSock.end(new Error('Disconnect dari dashboard'));
   }
 
-  clearScheduledRestart();
-  restartAttempt = 0;
-  await rm(env.authDir, { recursive: true, force: true });
-  addRuntimeLog('warn', 'bot', message);
-  updateConnectionState({
-    status: 'starting',
-    statusCode: undefined,
-    restartAttempt,
-    nextRestartAt: undefined,
+  updateState(inst, {
+    status: 'close',
+    qr: undefined,
+    qrDataUrl: undefined,
+    pairingCode: undefined,
+    lastError: 'Diputus dari dashboard'
+  });
+
+  addRuntimeLog('warn', 'bot', `Session [${sessionId}] diputus dari dashboard`);
+}
+
+export async function logoutSession(sessionId: string): Promise<void> {
+  const inst = sessions.get(sessionId);
+  if (!inst) throw new Error(`Session ${sessionId} tidak ditemukan.`);
+
+  clearSessionRestart(inst);
+
+  if (inst.sock) {
+    try {
+      await inst.sock.logout();
+    } catch {
+      inst.sock.end(new Error('Logout'));
+    }
+    inst.sock = undefined;
+  }
+
+  await rm(authDir(sessionId), { recursive: true, force: true });
+
+  updateState(inst, {
+    status: 'close',
     qr: undefined,
     qrDataUrl: undefined,
     pairingCode: undefined,
     phoneNumber: undefined,
-    lastError: undefined
+    lastError: 'Logged out dari dashboard'
   });
+
+  addRuntimeLog('warn', 'bot', `Session [${sessionId}] logged out`);
 }
 
-function clearScheduledRestart(): void {
-  if (restartTimer) {
-    clearTimeout(restartTimer);
-    restartTimer = undefined;
+export async function deleteSession(sessionId: string): Promise<void> {
+  if (sessionId === 'default') throw new Error('Tidak bisa hapus session default.');
+  await logoutSession(sessionId);
+  sessions.delete(sessionId);
+}
+
+async function resetLoginSession(sessionId: string, message: string): Promise<void> {
+  const inst = sessions.get(sessionId);
+
+  if (inst?.sock) {
+    const previousSock = inst.sock;
+    inst.sock = undefined;
+    previousSock.end(new Error(message));
+  }
+
+  if (inst) {
+    clearSessionRestart(inst);
+    inst.restartAttempt = 0;
+  }
+
+  await rm(authDir(sessionId), { recursive: true, force: true });
+  addRuntimeLog('warn', 'bot', `[${sessionId}] ${message}`);
+
+  if (inst) {
+    updateState(inst, {
+      status: 'starting',
+      statusCode: undefined,
+      restartAttempt: 0,
+      nextRestartAt: undefined,
+      qr: undefined,
+      qrDataUrl: undefined,
+      pairingCode: undefined,
+      phoneNumber: undefined,
+      lastError: undefined
+    });
   }
 }
 
-function scheduleRestart(reason: string, statusCode?: number): void {
-  if (restartTimer || isStarting) {
-    return;
+function clearSessionRestart(inst: SessionInstance): void {
+  if (inst.restartTimer) {
+    clearTimeout(inst.restartTimer);
+    inst.restartTimer = undefined;
   }
+}
 
-  restartAttempt += 1;
-  const delayMs = Math.min(30_000, 2_000 * restartAttempt);
+function scheduleRestart(inst: SessionInstance, reason: string, statusCode?: number): void {
+  if (inst.restartTimer || inst.isStarting) return;
+
+  inst.restartAttempt += 1;
+  const delayMs = Math.min(30_000, 2_000 * inst.restartAttempt);
   const nextRestartAt = new Date(Date.now() + delayMs).toISOString();
 
-  addRuntimeLog('warn', 'bot', 'Auto-restart dijadwalkan', {
-    reason,
-    statusCode,
-    restartAttempt,
-    delayMs
+  addRuntimeLog('warn', 'bot', `Auto-restart dijadwalkan [${inst.id}]`, {
+    reason, statusCode, attempt: inst.restartAttempt, delayMs
   });
 
-  updateConnectionState({
-    restartAttempt,
-    nextRestartAt
-  });
+  updateState(inst, { restartAttempt: inst.restartAttempt, nextRestartAt });
 
-  restartTimer = setTimeout(() => {
-    restartTimer = undefined;
-    addRuntimeLog('info', 'bot', 'Auto-restart bot dimulai', { restartAttempt });
-    void startWhatsAppBot();
+  inst.restartTimer = setTimeout(() => {
+    inst.restartTimer = undefined;
+    addRuntimeLog('info', 'bot', `Auto-restart [${inst.id}]`, { attempt: inst.restartAttempt });
+    void startSession(inst.id, inst.label);
   }, delayMs);
 }
 
-export async function startWhatsAppBot(): Promise<void> {
-  if (isStarting) {
-    addRuntimeLog('info', 'bot', 'Start bot diabaikan karena proses start masih berjalan');
+export async function startSession(sessionId: string, label: string): Promise<void> {
+  let inst = sessions.get(sessionId);
+
+  if (inst?.isStarting) {
+    addRuntimeLog('info', 'bot', `Start [${sessionId}] diabaikan (sudah jalan)`);
     return;
   }
 
-  isStarting = true;
-  clearScheduledRestart();
-  addRuntimeLog('info', 'bot', 'Bot WhatsApp mulai dinyalakan');
-  updateConnectionState({
+  if (!inst) {
+    inst = {
+      id: sessionId,
+      label,
+      sock: undefined,
+      state: makeDefaultState(sessionId, label),
+      isStarting: false,
+      restartAttempt: 0,
+      restartTimer: undefined
+    };
+    sessions.set(sessionId, inst);
+  }
+
+  inst.isStarting = true;
+  clearSessionRestart(inst);
+  addRuntimeLog('info', 'bot', `Bot [${sessionId}] mulai dinyalakan`);
+  updateState(inst, {
     status: 'starting',
     statusCode: undefined,
-    restartAttempt,
+    restartAttempt: inst.restartAttempt,
     nextRestartAt: undefined,
     lastError: undefined
   });
 
   try {
-    const { state, saveCreds } = await useMultiFileAuthState(env.authDir);
+    const { state, saveCreds } = await useMultiFileAuthState(authDir(sessionId));
     const { version } = await fetchLatestBaileysVersion();
+
+    const settings = await getSettings();
 
     const waSock = makeWASocket({
       version,
@@ -224,16 +341,13 @@ export async function startWhatsAppBot(): Promise<void> {
       },
       logger,
       printQRInTerminal: false,
-      browser: [env.botName, 'Chrome', '1.0.0']
+      browser: [settings.botName, 'Chrome', '1.0.0']
     });
 
-    sock = waSock;
-    isStarting = false;
-    addRuntimeLog('info', 'bot', 'Socket WhatsApp dibuat, menunggu login');
-    updateConnectionState({
-      status: 'connecting',
-      statusCode: undefined
-    });
+    inst.sock = waSock;
+    inst.isStarting = false;
+    addRuntimeLog('info', 'bot', `Socket [${sessionId}] dibuat, menunggu login`);
+    updateState(inst, { status: 'connecting', statusCode: undefined });
 
     waSock.ev.on('creds.update', saveCreds);
 
@@ -243,8 +357,8 @@ export async function startWhatsAppBot(): Promise<void> {
       if (qr) {
         qrcode.generate(qr, { small: true });
         const qrDataUrl = await QRCode.toDataURL(qr);
-        addRuntimeLog('info', 'bot', 'QR login baru diterima');
-        updateConnectionState({
+        addRuntimeLog('info', 'bot', `QR login [${sessionId}]`);
+        updateState(inst!, {
           qr,
           qrDataUrl,
           pairingCode: undefined,
@@ -253,80 +367,85 @@ export async function startWhatsAppBot(): Promise<void> {
       }
 
       if (connection === 'open') {
-        restartAttempt = 0;
-        clearScheduledRestart();
-        updateConnectionState({
+        inst!.restartAttempt = 0;
+        clearSessionRestart(inst!);
+        updateState(inst!, {
           status: 'open',
           statusCode: undefined,
-          restartAttempt,
+          restartAttempt: 0,
           nextRestartAt: undefined,
           qr: undefined,
           qrDataUrl: undefined,
           pairingCode: undefined,
-          phoneNumber: undefined,
           lastError: undefined
         });
-        addRuntimeLog('info', 'bot', 'WhatsApp terhubung');
-        logger.info('whatsapp connected');
+        addRuntimeLog('info', 'bot', `WhatsApp terhubung [${sessionId}]`);
+        logger.info(`whatsapp connected [${sessionId}]`);
       }
 
       if (connection === 'close') {
-        if (sock !== waSock) {
-          return;
-        }
+        if (inst!.sock !== waSock) return;
 
         const statusCode = (lastDisconnect?.error as Boom | undefined)?.output?.statusCode;
         const isLoggedOut = statusCode === DisconnectReason.loggedOut;
-        const shouldReconnect = true;
         const errorMessage = lastDisconnect?.error?.message;
 
-        sock = undefined;
+        inst!.sock = undefined;
+
         if (isLoggedOut) {
-          await rm(env.authDir, { recursive: true, force: true });
-          addRuntimeLog('warn', 'bot', 'Session auth invalid, auth direset otomatis');
+          await rm(authDir(sessionId), { recursive: true, force: true });
+          addRuntimeLog('warn', 'bot', `Auth invalid [${sessionId}], direset`);
         }
 
-        updateConnectionState({
+        updateState(inst!, {
           status: 'close',
           statusCode,
-          restartAttempt,
+          restartAttempt: inst!.restartAttempt,
           qr: undefined,
           qrDataUrl: undefined,
           lastError: errorMessage
         });
 
-        addRuntimeLog('warn', 'bot', 'WhatsApp terputus', {
-          statusCode,
-          shouldReconnect,
-          error: errorMessage
+        addRuntimeLog('warn', 'bot', `WhatsApp terputus [${sessionId}]`, {
+          statusCode, error: errorMessage
         });
-        logger.warn({ statusCode, shouldReconnect }, 'whatsapp disconnected');
 
-        if (shouldReconnect) {
-          scheduleRestart(errorMessage ?? 'connection closed', statusCode);
-        }
+        scheduleRestart(inst!, errorMessage ?? 'connection closed', statusCode);
       }
     });
 
     waSock.ev.on('messages.upsert', async ({ messages, type }) => {
-      if (type !== 'notify') {
-        return;
-      }
+      if (type !== 'notify') return;
 
       for (const message of messages) {
-        await handleIncomingMessage(waSock, message);
+        await handleIncomingMessage(waSock, message, sessionId);
       }
     });
   } catch (error) {
-    isStarting = false;
+    inst.isStarting = false;
     const message = error instanceof Error ? error.message : 'Gagal start bot.';
 
-    addRuntimeLog('error', 'bot', 'Start bot gagal', { error: message });
-    updateConnectionState({
+    addRuntimeLog('error', 'bot', `Start [${sessionId}] gagal`, { error: message });
+    updateState(inst, {
       status: 'close',
       statusCode: undefined,
       lastError: message
     });
-    scheduleRestart(message);
+    scheduleRestart(inst, message);
   }
+}
+
+export async function startAllSessions(): Promise<void> {
+  const settings = await getSettings();
+
+  for (const sessionConfig of settings.sessions) {
+    if (sessionConfig.autoStart) {
+      await startSession(sessionConfig.id, sessionConfig.label);
+    }
+  }
+}
+
+// Legacy compat
+export async function startWhatsAppBot(): Promise<void> {
+  await startAllSessions();
 }

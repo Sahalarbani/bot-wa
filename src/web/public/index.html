@@ -7,89 +7,380 @@
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
-    <main class="shell">
-      <section class="panel status-panel">
-        <div class="brand">
+    <div id="app">
+      <aside class="sidebar" :class="{ open: sidebarOpen }">
+        <div class="sidebar-brand">
           <div class="mark">KT</div>
-          <div>
-            <h1>Bot WA Karang Taruna</h1>
-            <p>Dashboard login Baileys</p>
+          <span>Karang Taruna</span>
+          <button class="sidebar-close" @click="sidebarOpen = false">✕</button>
+        </div>
+        <nav class="sidebar-nav">
+          <a
+            v-for="item in navItems"
+            :key="item.id"
+            href="#"
+            class="nav-item"
+            :class="{ active: currentPage === item.id }"
+            @click.prevent="navigate(item.id)"
+          >
+            <span class="nav-icon">{{ item.icon }}</span>
+            <span>{{ item.label }}</span>
+          </a>
+        </nav>
+        <div class="sidebar-footer">
+          <div class="status-pill" :class="botStatus">
+            <span class="pill-dot"></span>
+            <span>{{ statusLabel }}</span>
           </div>
         </div>
+      </aside>
 
-        <div class="status-row">
-          <span class="dot" id="statusDot"></span>
-          <span id="statusText">Memuat status...</span>
+      <div class="sidebar-backdrop" :class="{ visible: sidebarOpen }" @click="sidebarOpen = false"></div>
+
+      <main class="main-content">
+        <header class="topbar">
+          <button class="menu-toggle" @click="sidebarOpen = !sidebarOpen">☰</button>
+          <h1 class="page-title">{{ currentNav.label }}</h1>
+        </header>
+
+        <div class="page-body">
+          <!-- Dashboard -->
+          <template v-if="currentPage === 'dashboard'">
+            <div class="card-grid cols-3">
+              <div class="stat-card">
+                <div class="stat-icon accent">🤖</div>
+                <div class="stat-info">
+                  <span class="stat-label">Status Bot</span>
+                  <strong class="stat-value">{{ statusLabel }}</strong>
+                </div>
+              </div>
+              <div class="stat-card">
+                <div class="stat-icon warn">🔄</div>
+                <div class="stat-info">
+                  <span class="stat-label">Restart</span>
+                  <strong class="stat-value">{{ connection.restartAttempt ?? 0 }}x</strong>
+                </div>
+              </div>
+              <div class="stat-card">
+                <div class="stat-icon info">⏱️</div>
+                <div class="stat-info">
+                  <span class="stat-label">Uptime</span>
+                  <strong class="stat-value">{{ uptime }}</strong>
+                </div>
+              </div>
+            </div>
+
+            <div class="card-grid cols-2">
+              <div class="card">
+                <div class="card-header">
+                  <h2>Login QR</h2>
+                  <div class="card-actions">
+                    <button class="btn sm secondary" @click="refreshStatus">Refresh</button>
+                    <button class="btn sm secondary" @click="refreshQr" :disabled="botStatus === 'open'">Refresh QR</button>
+                  </div>
+                </div>
+                <div class="qr-area">
+                  <img v-if="connection.qrDataUrl" :src="connection.qrDataUrl" alt="QR" />
+                  <p v-else class="muted">
+                    {{ botStatus === 'open' ? 'Bot sudah terhubung.' : 'QR belum tersedia.' }}
+                  </p>
+                </div>
+                <p class="hint">Scan QR lewat WhatsApp → Perangkat tertaut → Tautkan perangkat.</p>
+              </div>
+
+              <div class="card">
+                <div class="card-header">
+                  <h2>Tautkan dengan Nomor</h2>
+                </div>
+                <p class="muted">Format 08 dan +62 akan otomatis diubah ke 62.</p>
+                <form class="form-group" @submit.prevent="requestPairing">
+                  <label>Nomor WhatsApp</label>
+                  <div class="input-row">
+                    <input v-model="pairingPhone" inputmode="numeric" placeholder="628xxxxxxxxxx" />
+                    <button class="btn" type="submit" :disabled="pairingLoading">{{ pairingLoading ? 'Meminta...' : 'Minta Kode' }}</button>
+                  </div>
+                </form>
+                <div class="code-display" v-if="pairingResult.code">
+                  <span class="muted">Kode pairing</span>
+                  <div class="code-row">
+                    <strong>{{ pairingResult.code }}</strong>
+                    <button class="btn sm secondary" @click="copyPairingCode">{{ copyLabel }}</button>
+                  </div>
+                  <small class="muted" v-if="pairingResult.phone">Nomor: {{ pairingResult.phone }}</small>
+                </div>
+                <p v-if="pairingError" class="error-text">{{ pairingError }}</p>
+              </div>
+            </div>
+          </template>
+
+          <!-- Agenda -->
+          <template v-if="currentPage === 'agenda'">
+            <div class="page-toolbar">
+              <div class="input-row">
+                <input v-model="chatIdInput" placeholder="Chat ID grup" />
+                <button class="btn" @click="loadAgenda">Muat</button>
+              </div>
+            </div>
+            <div class="card" v-if="agenda.loaded">
+              <div class="card-header">
+                <h2>Agenda ({{ agenda.items.length }})</h2>
+                <button class="btn sm" @click="agenda.showForm = !agenda.showForm">
+                  {{ agenda.showForm ? 'Batal' : '+ Tambah' }}
+                </button>
+              </div>
+              <form v-if="agenda.showForm" class="inline-form" @submit.prevent="submitAgenda">
+                <input v-model="agenda.form.title" placeholder="Judul agenda" required />
+                <input v-model="agenda.form.scheduledAt" type="datetime-local" required />
+                <input v-model="agenda.form.location" placeholder="Lokasi (opsional)" />
+                <input v-model="agenda.form.note" placeholder="Catatan (opsional)" />
+                <button class="btn" type="submit">Simpan</button>
+              </form>
+              <p v-if="agenda.items.length === 0" class="muted center">Belum ada agenda.</p>
+              <div class="data-table-wrap" v-else>
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>#</th>
+                      <th>Judul</th>
+                      <th>Waktu</th>
+                      <th>Lokasi</th>
+                      <th>Catatan</th>
+                      <th>Absensi</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="item in agenda.items" :key="item.id">
+                      <td>{{ item.id }}</td>
+                      <td><strong>{{ item.title }}</strong></td>
+                      <td>{{ fmtDate(item.scheduledAt) }}</td>
+                      <td>{{ item.location || '-' }}</td>
+                      <td>{{ item.note || '-' }}</td>
+                      <td>
+                        <button class="btn xs secondary" @click="openAbsensi(item)">Lihat</button>
+                      </td>
+                      <td>
+                        <button class="btn xs danger" @click="removeAgenda(item.id)">Hapus</button>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- Absensi modal -->
+            <div class="modal-backdrop" v-if="absensi.visible" @click.self="absensi.visible = false">
+              <div class="modal">
+                <div class="card-header">
+                  <h2>Absensi — {{ absensi.agendaTitle }}</h2>
+                  <button class="btn sm secondary" @click="absensi.visible = false">Tutup</button>
+                </div>
+                <p v-if="absensi.items.length === 0" class="muted center">Belum ada absensi.</p>
+                <div class="data-table-wrap" v-else>
+                  <table class="data-table">
+                    <thead>
+                      <tr><th>Nama</th><th>Status</th><th>Catatan</th><th>Waktu</th></tr>
+                    </thead>
+                    <tbody>
+                      <tr v-for="entry in absensi.items" :key="entry.senderId">
+                        <td>{{ entry.senderName }}</td>
+                        <td>
+                          <span class="badge" :class="entry.status">{{ entry.status }}</span>
+                        </td>
+                        <td>{{ entry.note || '-' }}</td>
+                        <td>{{ fmtDate(entry.createdAt) }}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </template>
+
+          <!-- Pengumuman -->
+          <template v-if="currentPage === 'pengumuman'">
+            <div class="page-toolbar">
+              <div class="input-row">
+                <input v-model="chatIdInput" placeholder="Chat ID grup" />
+                <button class="btn" @click="loadPengumuman">Muat</button>
+              </div>
+            </div>
+            <div class="card" v-if="pengumuman.loaded">
+              <div class="card-header">
+                <h2>Pengumuman ({{ pengumuman.items.length }})</h2>
+                <button class="btn sm" @click="pengumuman.showForm = !pengumuman.showForm">
+                  {{ pengumuman.showForm ? 'Batal' : '+ Tambah' }}
+                </button>
+              </div>
+              <form v-if="pengumuman.showForm" class="inline-form" @submit.prevent="submitPengumuman">
+                <input v-model="pengumuman.form.title" placeholder="Judul" required />
+                <textarea v-model="pengumuman.form.body" placeholder="Isi pengumuman" rows="3" required></textarea>
+                <button class="btn" type="submit">Simpan</button>
+              </form>
+              <p v-if="pengumuman.items.length === 0" class="muted center">Belum ada pengumuman.</p>
+              <div v-else class="announce-list">
+                <div class="announce-item" v-for="item in pengumuman.items" :key="item.id">
+                  <div class="announce-head">
+                    <strong>#{{ item.id }} {{ item.title }}</strong>
+                    <button class="btn xs danger" @click="removePengumuman(item.id)">Hapus</button>
+                  </div>
+                  <p>{{ item.body }}</p>
+                  <small class="muted">{{ fmtDate(item.createdAt) }}</small>
+                </div>
+              </div>
+            </div>
+          </template>
+
+          <!-- Anggota -->
+          <template v-if="currentPage === 'anggota'">
+            <div class="page-toolbar">
+              <div class="input-row">
+                <input v-model="chatIdInput" placeholder="Chat ID grup" />
+                <button class="btn" @click="loadAnggota">Muat</button>
+              </div>
+            </div>
+            <div class="card" v-if="anggota.loaded">
+              <div class="card-header">
+                <h2>Anggota ({{ anggota.items.length }})</h2>
+                <button class="btn sm" @click="anggota.showForm = !anggota.showForm">
+                  {{ anggota.showForm ? 'Batal' : '+ Tambah' }}
+                </button>
+              </div>
+              <form v-if="anggota.showForm" class="inline-form" @submit.prevent="submitAnggota">
+                <input v-model="anggota.form.name" placeholder="Nama lengkap" required />
+                <input v-model="anggota.form.phone" placeholder="No HP (opsional)" />
+                <input v-model="anggota.form.role" placeholder="Jabatan (opsional)" />
+                <button class="btn" type="submit">Simpan</button>
+              </form>
+              <p v-if="anggota.items.length === 0" class="muted center">Belum ada data anggota.</p>
+              <div class="data-table-wrap" v-else>
+                <table class="data-table">
+                  <thead>
+                    <tr><th>#</th><th>Nama</th><th>HP</th><th>Jabatan</th><th></th></tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="item in anggota.items" :key="item.id">
+                      <td>{{ item.id }}</td>
+                      <td><strong>{{ item.name }}</strong></td>
+                      <td>{{ item.phone || '-' }}</td>
+                      <td>{{ item.role || '-' }}</td>
+                      <td>
+                        <button class="btn xs danger" @click="removeAnggota(item.id)">Hapus</button>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </template>
+
+          <!-- Kas -->
+          <template v-if="currentPage === 'kas'">
+            <div class="page-toolbar">
+              <div class="input-row">
+                <input v-model="chatIdInput" placeholder="Chat ID grup" />
+                <button class="btn" @click="loadKas">Muat</button>
+              </div>
+            </div>
+            <template v-if="kas.loaded">
+              <div class="card-grid cols-3">
+                <div class="stat-card">
+                  <div class="stat-icon accent">📥</div>
+                  <div class="stat-info">
+                    <span class="stat-label">Pemasukan</span>
+                    <strong class="stat-value">{{ fmtRupiah(kas.totalMasuk) }}</strong>
+                  </div>
+                </div>
+                <div class="stat-card">
+                  <div class="stat-icon warn">📤</div>
+                  <div class="stat-info">
+                    <span class="stat-label">Pengeluaran</span>
+                    <strong class="stat-value">{{ fmtRupiah(kas.totalKeluar) }}</strong>
+                  </div>
+                </div>
+                <div class="stat-card">
+                  <div class="stat-icon" :class="kas.saldo >= 0 ? 'accent' : 'danger'">💰</div>
+                  <div class="stat-info">
+                    <span class="stat-label">Saldo</span>
+                    <strong class="stat-value">{{ fmtRupiah(kas.saldo) }}</strong>
+                  </div>
+                </div>
+              </div>
+              <div class="card">
+                <div class="card-header">
+                  <h2>Riwayat Transaksi</h2>
+                  <button class="btn sm" @click="kas.showForm = !kas.showForm">
+                    {{ kas.showForm ? 'Batal' : '+ Tambah' }}
+                  </button>
+                </div>
+                <form v-if="kas.showForm" class="inline-form" @submit.prevent="submitKas">
+                  <div class="input-row">
+                    <select v-model="kas.form.type">
+                      <option value="masuk">Pemasukan</option>
+                      <option value="keluar">Pengeluaran</option>
+                    </select>
+                    <input v-model="kas.form.amount" type="number" min="1" placeholder="Jumlah" required />
+                  </div>
+                  <input v-model="kas.form.description" placeholder="Keterangan" required />
+                  <button class="btn" type="submit">Simpan</button>
+                </form>
+                <p v-if="kas.entries.length === 0" class="muted center">Belum ada transaksi.</p>
+                <div class="data-table-wrap" v-else>
+                  <table class="data-table">
+                    <thead>
+                      <tr><th>#</th><th>Tipe</th><th>Jumlah</th><th>Keterangan</th><th>Tanggal</th><th></th></tr>
+                    </thead>
+                    <tbody>
+                      <tr v-for="entry in kas.entries" :key="entry.id">
+                        <td>{{ entry.id }}</td>
+                        <td>
+                          <span class="badge" :class="entry.type">{{ entry.type === 'masuk' ? '📥 Masuk' : '📤 Keluar' }}</span>
+                        </td>
+                        <td>{{ fmtRupiah(entry.amount) }}</td>
+                        <td>{{ entry.description }}</td>
+                        <td>{{ fmtDate(entry.createdAt) }}</td>
+                        <td>
+                          <button class="btn xs danger" @click="removeKas(entry.id)">Hapus</button>
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </template>
+          </template>
+
+          <!-- Log -->
+          <template v-if="currentPage === 'log'">
+            <div class="card">
+              <div class="card-header">
+                <h2>Runtime Log</h2>
+                <button class="btn sm secondary" @click="logEntries = []">Bersihkan</button>
+              </div>
+              <div class="runtime-logs" ref="logContainer">
+                <div v-if="logEntries.length === 0" class="runtime-log info">
+                  <span class="message">Belum ada log.</span>
+                </div>
+                <div
+                  v-for="entry in logEntries.slice(-150)"
+                  :key="entry.id"
+                  class="runtime-log"
+                  :class="entry.level"
+                >
+                  <span class="time">{{ fmtDate(entry.createdAt) }}</span>
+                  <span class="level">{{ entry.level }}</span>
+                  <span class="source">{{ entry.source }}</span>
+                  <span class="message">{{ entry.message }}{{ entry.meta ? ' ' + JSON.stringify(entry.meta) : '' }}</span>
+                </div>
+              </div>
+            </div>
+          </template>
         </div>
-        <p class="status-detail" id="statusDetail">Realtime aktif, auto-refresh setiap 5 detik.</p>
-
-        <div class="toolbar">
-          <button type="button" class="secondary" id="refreshStatus">Refresh status</button>
-          <button type="button" class="secondary" id="refreshQr">Refresh QR</button>
-        </div>
-
-        <div class="qr-wrap" id="qrWrap">
-          <img id="qrImage" alt="QR WhatsApp" />
-          <p id="qrEmpty">QR belum tersedia. Tunggu koneksi bot menyiapkan sesi.</p>
-        </div>
-
-        <p class="hint">
-          Scan QR lewat WhatsApp: Perangkat tertaut - Tautkan perangkat.
-        </p>
-      </section>
-
-      <section class="panel action-panel">
-        <h2>Tautkan dengan nomor</h2>
-        <p class="muted">
-          Masukkan nomor WhatsApp. Format 08 dan +62 akan otomatis diubah ke 62.
-        </p>
-
-        <form id="pairingForm" class="form">
-          <label for="phoneNumber">Nomor WhatsApp</label>
-          <div class="input-row">
-            <input
-              id="phoneNumber"
-              name="phoneNumber"
-              inputmode="numeric"
-              autocomplete="tel"
-              placeholder="628xxxxxxxxxx"
-            />
-            <button type="submit">Minta kode</button>
-          </div>
-        </form>
-
-        <div class="code-box" id="codeBox">
-          <span>Kode pairing</span>
-          <div class="code-row">
-            <strong id="pairingCode">-</strong>
-            <button type="button" class="secondary" id="copyCode">Salin</button>
-          </div>
-          <small id="pairingPhone">Nomor: -</small>
-        </div>
-
-        <p class="hint">
-          Di WhatsApp pilih tautkan perangkat, lalu gunakan opsi tautkan dengan nomor jika tersedia.
-        </p>
-
-        <div class="log">
-          <span>Update terakhir</span>
-          <strong id="updatedAt">-</strong>
-        </div>
-      </section>
-
-      <section class="panel log-panel">
-        <div class="log-header">
-          <div>
-            <h2>Log Bot & API</h2>
-            <p class="muted">Pantau koneksi bot, auto-restart, dan request API.</p>
-          </div>
-          <button type="button" class="secondary" id="clearLogs">Bersihkan tampilan</button>
-        </div>
-        <div class="runtime-logs" id="runtimeLogs" aria-live="polite"></div>
-      </section>
-    </main>
+      </main>
+    </div>
 
     <script src="/socket.io/socket.io.js"></script>
+    <script src="https://unpkg.com/vue@3/dist/vue.global.prod.js"></script>
     <script src="/app.js"></script>
   </body>
 </html>

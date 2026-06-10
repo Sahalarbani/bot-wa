@@ -38,3 +38,16 @@ export function getSenderId(message: WAMessage): string {
 
   return jidNormalizedUser(participant ?? remoteJid ?? '');
 }
+
+export function getSenderName(message: WAMessage): string {
+  const pushName = message.pushName;
+
+  if (pushName) {
+    return pushName;
+  }
+
+  const senderId = getSenderId(message);
+  const digits = senderId.split('@')[0] ?? senderId;
+
+  return digits;
+}

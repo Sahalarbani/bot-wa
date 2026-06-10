@@ -1,247 +1,434 @@
+/* global Vue, io */
+const { createApp, ref, reactive, computed, watch, nextTick, onMounted, onUnmounted } = Vue;
+
 const socket = io();
 
-const statusDot = document.getElementById('statusDot');
-const statusText = document.getElementById('statusText');
-const statusDetail = document.getElementById('statusDetail');
-const qrWrap = document.getElementById('qrWrap');
-const qrImage = document.getElementById('qrImage');
-const qrEmpty = document.getElementById('qrEmpty');
-const pairingForm = document.getElementById('pairingForm');
-const phoneNumber = document.getElementById('phoneNumber');
-const pairingCode = document.getElementById('pairingCode');
-const pairingPhone = document.getElementById('pairingPhone');
-const updatedAt = document.getElementById('updatedAt');
-const refreshStatus = document.getElementById('refreshStatus');
-const refreshQr = document.getElementById('refreshQr');
-const copyCode = document.getElementById('copyCode');
-const runtimeLogs = document.getElementById('runtimeLogs');
-const clearLogs = document.getElementById('clearLogs');
-let latestStatus = 'starting';
-let logEntries = [];
+const app = createApp({
+  setup() {
+    const sidebarOpen = ref(false);
+    const currentPage = ref('dashboard');
 
-function statusLabel(status) {
-  if (status === 'open') return 'Terhubung';
-  if (status === 'connecting') return 'Menunggu login';
-  if (status === 'close') return 'Terputus';
-  return 'Menyiapkan bot';
-}
+    const navItems = [
+      { id: 'dashboard', label: 'Dashboard', icon: '🏠' },
+      { id: 'agenda', label: 'Agenda', icon: '📅' },
+      { id: 'pengumuman', label: 'Pengumuman', icon: '📢' },
+      { id: 'anggota', label: 'Anggota', icon: '👥' },
+      { id: 'kas', label: 'Kas', icon: '💰' },
+      { id: 'log', label: 'Log', icon: '📋' }
+    ];
 
-function renderState(state) {
-  latestStatus = state.status;
-  statusDot.className = `dot ${state.status ?? ''}`;
-  statusText.textContent = statusLabel(state.status);
-  const restartInfo = state.nextRestartAt
-    ? ` Restart berikutnya: ${new Date(state.nextRestartAt).toLocaleTimeString('id-ID')}.`
-    : '';
-  statusDetail.textContent = state.lastError
-    ? `Realtime aktif, auto-refresh setiap 5 detik. Error terakhir: ${state.lastError}.${restartInfo}`
-    : `Realtime aktif, auto-refresh setiap 5 detik.${restartInfo}`;
-  updatedAt.textContent = state.updatedAt
-    ? new Date(state.updatedAt).toLocaleString('id-ID')
-    : '-';
+    const currentNav = computed(() =>
+      navItems.find((n) => n.id === currentPage.value) || navItems[0]
+    );
 
-  if (state.qrDataUrl) {
-    qrWrap.classList.add('has-qr');
-    qrImage.src = state.qrDataUrl;
-  } else {
-    qrWrap.classList.remove('has-qr');
-    qrImage.removeAttribute('src');
-    qrEmpty.textContent =
-      state.status === 'open'
-        ? 'Bot sudah terhubung. QR tidak diperlukan.'
-        : 'QR belum tersedia. Tunggu koneksi bot menyiapkan sesi.';
-  }
+    function navigate(page) {
+      currentPage.value = page;
+      sidebarOpen.value = false;
+    }
 
-  if (state.pairingCode) {
-    pairingCode.textContent = state.pairingCode;
-  }
-
-  if (state.phoneNumber) {
-    pairingPhone.textContent = `Nomor: ${state.phoneNumber}`;
-  }
-
-  refreshQr.disabled = state.status === 'open';
-}
-
-function renderLogs() {
-  runtimeLogs.innerHTML = '';
-
-  if (logEntries.length === 0) {
-    const empty = document.createElement('div');
-    empty.className = 'runtime-log info';
-    empty.innerHTML = '<span class="message">Belum ada log.</span>';
-    runtimeLogs.appendChild(empty);
-    return;
-  }
-
-  for (const entry of logEntries.slice(-120)) {
-    const row = document.createElement('div');
-    row.className = `runtime-log ${entry.level}`;
-    const meta = entry.meta ? ` ${JSON.stringify(entry.meta)}` : '';
-    const time = document.createElement('span');
-    const level = document.createElement('span');
-    const source = document.createElement('span');
-    const message = document.createElement('span');
-
-    time.className = 'time';
-    level.className = 'level';
-    source.className = 'source';
-    message.className = 'message';
-    time.textContent = new Date(entry.createdAt).toLocaleString('id-ID');
-    level.textContent = entry.level;
-    source.textContent = entry.source;
-    message.textContent = `${entry.message}${meta}`;
-
-    row.append(time, level, source, message);
-    runtimeLogs.appendChild(row);
-  }
-
-  runtimeLogs.scrollTop = runtimeLogs.scrollHeight;
-}
-
-async function loadStatus() {
-  const response = await fetch('/api/status', { cache: 'no-store' });
-  const state = await response.json();
-  renderState(state);
-}
-
-async function loadLogs() {
-  const response = await fetch('/api/logs', { cache: 'no-store' });
-  logEntries = await response.json();
-  renderLogs();
-}
-
-async function refreshQrCode() {
-  refreshQr.disabled = true;
-  refreshQr.textContent = 'Refresh...';
-
-  try {
-    const response = await fetch('/api/refresh-qr', {
-      method: 'POST',
-      cache: 'no-store'
+    // --- Connection / Dashboard ---
+    const connection = reactive({
+      status: 'starting',
+      restartAttempt: 0,
+      nextRestartAt: null,
+      qr: null,
+      qrDataUrl: null,
+      pairingCode: null,
+      phoneNumber: null,
+      lastError: null
     });
-    const state = await response.json();
+    const uptimeSec = ref(0);
 
-    if (!response.ok) {
-      throw new Error(state.error ?? 'Gagal refresh QR.');
-    }
-
-    renderState(state);
-  } catch (error) {
-    qrWrap.classList.remove('has-qr');
-    qrEmpty.textContent = error instanceof Error ? error.message : 'Gagal refresh QR.';
-  } finally {
-    refreshQr.textContent = 'Refresh QR';
-    refreshQr.disabled = latestStatus === 'open';
-  }
-}
-
-function copyTextFallback(text) {
-  const textarea = document.createElement('textarea');
-  textarea.value = text;
-  textarea.setAttribute('readonly', '');
-  textarea.style.position = 'fixed';
-  textarea.style.left = '-9999px';
-  document.body.appendChild(textarea);
-  textarea.select();
-  const copied = document.execCommand('copy');
-  textarea.remove();
-
-  if (!copied) {
-    throw new Error('Clipboard tidak tersedia.');
-  }
-}
-
-pairingForm.addEventListener('submit', async (event) => {
-  event.preventDefault();
-
-  const button = pairingForm.querySelector('button');
-  button.disabled = true;
-  pairingCode.textContent = 'Meminta...';
-
-  try {
-    const response = await fetch('/api/pairing-code', {
-      method: 'POST',
-      cache: 'no-store',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ phoneNumber: phoneNumber.value })
+    const botStatus = computed(() => connection.status || 'starting');
+    const statusLabel = computed(() => {
+      const s = botStatus.value;
+      if (s === 'open') return 'Terhubung';
+      if (s === 'connecting') return 'Menunggu login';
+      if (s === 'close') return 'Terputus';
+      return 'Menyiapkan...';
     });
-    const data = await response.json();
+    const uptime = computed(() => {
+      const s = uptimeSec.value;
+      if (s < 60) return `${s}s`;
+      if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+      const h = Math.floor(s / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      return `${h}h ${m}m`;
+    });
 
-    if (!response.ok) {
-      throw new Error(data.error ?? 'Gagal meminta kode.');
+    function applyConnectionState(state) {
+      for (const key of Object.keys(state)) {
+        if (key in connection) connection[key] = state[key];
+      }
     }
 
-    pairingCode.textContent = data.code;
-    pairingPhone.textContent = data.phoneNumber ? `Nomor: ${data.phoneNumber}` : 'Nomor: -';
-  } catch (error) {
-    pairingCode.textContent = error instanceof Error ? error.message : 'Gagal.';
-  } finally {
-    button.disabled = false;
-  }
-});
-
-refreshStatus.addEventListener('click', () => {
-  loadStatus().catch(() => {
-    statusText.textContent = 'Gagal refresh status';
-  });
-});
-
-refreshQr.addEventListener('click', () => {
-  refreshQrCode();
-});
-
-copyCode.addEventListener('click', async () => {
-  const code = pairingCode.textContent?.trim();
-
-  if (!code || code === '-' || code === 'Meminta...') {
-    return;
-  }
-
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(code);
-    } else {
-      copyTextFallback(code);
+    async function refreshStatus() {
+      try {
+        const res = await fetch('/api/health', { cache: 'no-store' });
+        const data = await res.json();
+        uptimeSec.value = data.uptimeSec ?? 0;
+        const stRes = await fetch('/api/status', { cache: 'no-store' });
+        const stData = await stRes.json();
+        applyConnectionState(stData);
+      } catch {}
     }
 
-    copyCode.textContent = 'Tersalin';
-    setTimeout(() => {
-      copyCode.textContent = 'Salin';
-    }, 1500);
-  } catch {
-    copyCode.textContent = 'Gagal';
-    setTimeout(() => {
-      copyCode.textContent = 'Salin';
-    }, 1500);
+    async function refreshQr() {
+      try {
+        const res = await fetch('/api/refresh-qr', { method: 'POST', cache: 'no-store' });
+        const data = await res.json();
+        if (res.ok) applyConnectionState(data);
+      } catch {}
+    }
+
+    // Pairing
+    const pairingPhone = ref('');
+    const pairingLoading = ref(false);
+    const pairingResult = reactive({ code: '', phone: '' });
+    const pairingError = ref('');
+    const copyLabel = ref('Salin');
+
+    async function requestPairing() {
+      pairingLoading.value = true;
+      pairingError.value = '';
+      try {
+        const res = await fetch('/api/pairing-code', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ phoneNumber: pairingPhone.value })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Gagal');
+        pairingResult.code = data.code;
+        pairingResult.phone = data.phoneNumber || '';
+      } catch (err) {
+        pairingError.value = err.message;
+      } finally {
+        pairingLoading.value = false;
+      }
+    }
+
+    async function copyPairingCode() {
+      try {
+        await navigator.clipboard.writeText(pairingResult.code);
+        copyLabel.value = 'Tersalin';
+      } catch {
+        copyLabel.value = 'Gagal';
+      }
+      setTimeout(() => { copyLabel.value = 'Salin'; }, 1500);
+    }
+
+    // --- Shared chatId ---
+    const chatIdInput = ref('');
+
+    // --- Agenda ---
+    const agenda = reactive({
+      loaded: false,
+      items: [],
+      showForm: false,
+      form: { title: '', scheduledAt: '', location: '', note: '' }
+    });
+
+    async function loadAgenda() {
+      if (!chatIdInput.value) return;
+      try {
+        const res = await fetch(`/api/agenda?chatId=${encodeURIComponent(chatIdInput.value)}`);
+        agenda.items = await res.json();
+        agenda.loaded = true;
+      } catch {}
+    }
+
+    async function submitAgenda() {
+      try {
+        const res = await fetch('/api/agenda', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chatId: chatIdInput.value,
+            title: agenda.form.title,
+            scheduledAt: new Date(agenda.form.scheduledAt).toISOString(),
+            location: agenda.form.location || undefined,
+            note: agenda.form.note || undefined
+          })
+        });
+        if (res.ok) {
+          agenda.form = { title: '', scheduledAt: '', location: '', note: '' };
+          agenda.showForm = false;
+          await loadAgenda();
+        }
+      } catch {}
+    }
+
+    async function removeAgenda(id) {
+      if (!confirm(`Hapus agenda #${id}?`)) return;
+      try {
+        await fetch(`/api/agenda/${id}?chatId=${encodeURIComponent(chatIdInput.value)}`, { method: 'DELETE' });
+        await loadAgenda();
+      } catch {}
+    }
+
+    // --- Absensi modal ---
+    const absensi = reactive({
+      visible: false,
+      agendaTitle: '',
+      items: []
+    });
+
+    async function openAbsensi(agendaItem) {
+      try {
+        const res = await fetch(
+          `/api/absensi?chatId=${encodeURIComponent(chatIdInput.value)}&agendaId=${agendaItem.id}`
+        );
+        absensi.items = await res.json();
+        absensi.agendaTitle = agendaItem.title;
+        absensi.visible = true;
+      } catch {}
+    }
+
+    // --- Pengumuman ---
+    const pengumuman = reactive({
+      loaded: false,
+      items: [],
+      showForm: false,
+      form: { title: '', body: '' }
+    });
+
+    async function loadPengumuman() {
+      if (!chatIdInput.value) return;
+      try {
+        const res = await fetch(`/api/pengumuman?chatId=${encodeURIComponent(chatIdInput.value)}`);
+        pengumuman.items = await res.json();
+        pengumuman.loaded = true;
+      } catch {}
+    }
+
+    async function submitPengumuman() {
+      try {
+        const res = await fetch('/api/pengumuman', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chatId: chatIdInput.value,
+            title: pengumuman.form.title,
+            body: pengumuman.form.body
+          })
+        });
+        if (res.ok) {
+          pengumuman.form = { title: '', body: '' };
+          pengumuman.showForm = false;
+          await loadPengumuman();
+        }
+      } catch {}
+    }
+
+    async function removePengumuman(id) {
+      if (!confirm(`Hapus pengumuman #${id}?`)) return;
+      try {
+        await fetch(`/api/pengumuman/${id}?chatId=${encodeURIComponent(chatIdInput.value)}`, { method: 'DELETE' });
+        await loadPengumuman();
+      } catch {}
+    }
+
+    // --- Anggota ---
+    const anggota = reactive({
+      loaded: false,
+      items: [],
+      showForm: false,
+      form: { name: '', phone: '', role: '' }
+    });
+
+    async function loadAnggota() {
+      if (!chatIdInput.value) return;
+      try {
+        const res = await fetch(`/api/anggota?chatId=${encodeURIComponent(chatIdInput.value)}`);
+        anggota.items = await res.json();
+        anggota.loaded = true;
+      } catch {}
+    }
+
+    async function submitAnggota() {
+      try {
+        const res = await fetch('/api/anggota', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chatId: chatIdInput.value,
+            name: anggota.form.name,
+            phone: anggota.form.phone || undefined,
+            role: anggota.form.role || undefined
+          })
+        });
+        if (res.ok) {
+          anggota.form = { name: '', phone: '', role: '' };
+          anggota.showForm = false;
+          await loadAnggota();
+        }
+      } catch {}
+    }
+
+    async function removeAnggota(id) {
+      if (!confirm(`Hapus anggota #${id}?`)) return;
+      try {
+        await fetch(`/api/anggota/${id}?chatId=${encodeURIComponent(chatIdInput.value)}`, { method: 'DELETE' });
+        await loadAnggota();
+      } catch {}
+    }
+
+    // --- Kas ---
+    const kas = reactive({
+      loaded: false,
+      entries: [],
+      totalMasuk: 0,
+      totalKeluar: 0,
+      saldo: 0,
+      showForm: false,
+      form: { type: 'masuk', amount: '', description: '' }
+    });
+
+    async function loadKas() {
+      if (!chatIdInput.value) return;
+      try {
+        const res = await fetch(`/api/kas?chatId=${encodeURIComponent(chatIdInput.value)}`);
+        const data = await res.json();
+        kas.entries = data.entries || [];
+        kas.totalMasuk = data.totalMasuk || 0;
+        kas.totalKeluar = data.totalKeluar || 0;
+        kas.saldo = data.saldo || 0;
+        kas.loaded = true;
+      } catch {}
+    }
+
+    async function submitKas() {
+      try {
+        const res = await fetch('/api/kas', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chatId: chatIdInput.value,
+            type: kas.form.type,
+            amount: Number(kas.form.amount),
+            description: kas.form.description
+          })
+        });
+        if (res.ok) {
+          kas.form = { type: 'masuk', amount: '', description: '' };
+          kas.showForm = false;
+          await loadKas();
+        }
+      } catch {}
+    }
+
+    async function removeKas(id) {
+      if (!confirm(`Hapus transaksi #${id}?`)) return;
+      try {
+        await fetch(`/api/kas/${id}?chatId=${encodeURIComponent(chatIdInput.value)}`, { method: 'DELETE' });
+        await loadKas();
+      } catch {}
+    }
+
+    // --- Log ---
+    const logEntries = ref([]);
+    const logContainer = ref(null);
+
+    function scrollLogs() {
+      nextTick(() => {
+        if (logContainer.value) {
+          logContainer.value.scrollTop = logContainer.value.scrollHeight;
+        }
+      });
+    }
+
+    // --- Formatters ---
+    function fmtDate(val) {
+      if (!val) return '-';
+      return new Date(val).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' });
+    }
+
+    function fmtRupiah(amount) {
+      return new Intl.NumberFormat('id-ID', {
+        style: 'currency',
+        currency: 'IDR',
+        minimumFractionDigits: 0,
+        maximumFractionDigits: 0
+      }).format(amount || 0);
+    }
+
+    // --- Socket ---
+    let statusInterval;
+
+    onMounted(() => {
+      refreshStatus();
+
+      socket.on('connection.update', (state) => {
+        applyConnectionState(state);
+      });
+
+      socket.on('logs.snapshot', (entries) => {
+        logEntries.value = entries;
+        scrollLogs();
+      });
+
+      socket.on('log.created', (entry) => {
+        logEntries.value.push(entry);
+        if (logEntries.value.length > 200) {
+          logEntries.value = logEntries.value.slice(-200);
+        }
+        scrollLogs();
+      });
+
+      statusInterval = setInterval(() => {
+        refreshStatus();
+      }, 5000);
+    });
+
+    onUnmounted(() => {
+      clearInterval(statusInterval);
+    });
+
+    return {
+      sidebarOpen,
+      currentPage,
+      navItems,
+      currentNav,
+      navigate,
+      connection,
+      botStatus,
+      statusLabel,
+      uptime,
+      refreshStatus,
+      refreshQr,
+      pairingPhone,
+      pairingLoading,
+      pairingResult,
+      pairingError,
+      copyLabel,
+      requestPairing,
+      copyPairingCode,
+      chatIdInput,
+      agenda,
+      loadAgenda,
+      submitAgenda,
+      removeAgenda,
+      absensi,
+      openAbsensi,
+      pengumuman,
+      loadPengumuman,
+      submitPengumuman,
+      removePengumuman,
+      anggota,
+      loadAnggota,
+      submitAnggota,
+      removeAnggota,
+      kas,
+      loadKas,
+      submitKas,
+      removeKas,
+      logEntries,
+      logContainer,
+      fmtDate,
+      fmtRupiah
+    };
   }
 });
 
-clearLogs.addEventListener('click', () => {
-  logEntries = [];
-  renderLogs();
-});
-
-socket.on('connection.update', renderState);
-socket.on('logs.snapshot', (entries) => {
-  logEntries = entries;
-  renderLogs();
-});
-socket.on('log.created', (entry) => {
-  logEntries.push(entry);
-
-  if (logEntries.length > 200) {
-    logEntries = logEntries.slice(-200);
-  }
-
-  renderLogs();
-});
-
-loadStatus().catch(() => {
-  statusText.textContent = 'Dashboard gagal membaca status bot';
-});
-loadLogs().catch(() => undefined);
-
-setInterval(() => {
-  loadStatus().catch(() => undefined);
-}, 5000);
+app.mount('#app');
