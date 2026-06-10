@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Bot WA Karang Taruna</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <section class="panel status-panel">
+        <div class="brand">
+          <div class="mark">KT</div>
+          <div>
+            <h1>Bot WA Karang Taruna</h1>
+            <p>Dashboard login Baileys</p>
+          </div>
+        </div>
+
+        <div class="status-row">
+          <span class="dot" id="statusDot"></span>
+          <span id="statusText">Memuat status...</span>
+        </div>
+        <p class="status-detail" id="statusDetail">Realtime aktif, auto-refresh setiap 5 detik.</p>
+
+        <div class="toolbar">
+          <button type="button" class="secondary" id="refreshStatus">Refresh status</button>
+          <button type="button" class="secondary" id="refreshQr">Refresh QR</button>
+        </div>
+
+        <div class="qr-wrap" id="qrWrap">
+          <img id="qrImage" alt="QR WhatsApp" />
+          <p id="qrEmpty">QR belum tersedia. Tunggu koneksi bot menyiapkan sesi.</p>
+        </div>
+
+        <p class="hint">
+          Scan QR lewat WhatsApp: Perangkat tertaut - Tautkan perangkat.
+        </p>
+      </section>
+
+      <section class="panel action-panel">
+        <h2>Tautkan dengan nomor</h2>
+        <p class="muted">
+          Masukkan nomor WhatsApp. Format 08 dan +62 akan otomatis diubah ke 62.
+        </p>
+
+        <form id="pairingForm" class="form">
+          <label for="phoneNumber">Nomor WhatsApp</label>
+          <div class="input-row">
+            <input
+              id="phoneNumber"
+              name="phoneNumber"
+              inputmode="numeric"
+              autocomplete="tel"
+              placeholder="628xxxxxxxxxx"
+            />
+            <button type="submit">Minta kode</button>
+          </div>
+        </form>
+
+        <div class="code-box" id="codeBox">
+          <span>Kode pairing</span>
+          <div class="code-row">
+            <strong id="pairingCode">-</strong>
+            <button type="button" class="secondary" id="copyCode">Salin</button>
+          </div>
+          <small id="pairingPhone">Nomor: -</small>
+        </div>
+
+        <p class="hint">
+          Di WhatsApp pilih tautkan perangkat, lalu gunakan opsi tautkan dengan nomor jika tersedia.
+        </p>
+
+        <div class="log">
+          <span>Update terakhir</span>
+          <strong id="updatedAt">-</strong>
+        </div>
+      </section>
+
+      <section class="panel log-panel">
+        <div class="log-header">
+          <div>
+            <h2>Log Bot & API</h2>
+            <p class="muted">Pantau koneksi bot, auto-restart, dan request API.</p>
+          </div>
+          <button type="button" class="secondary" id="clearLogs">Bersihkan tampilan</button>
+        </div>
+        <div class="runtime-logs" id="runtimeLogs" aria-live="polite"></div>
+      </section>
+    </main>
+
+    <script src="/socket.io/socket.io.js"></script>
+    <script src="/app.js"></script>
+  </body>
+</html>
