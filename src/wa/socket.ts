@@ -40,6 +40,7 @@ type SessionInstance = {
   isStarting: boolean;
   restartAttempt: number;
   restartTimer: NodeJS.Timeout | undefined;
+  manualDisconnect: boolean;
 };
 
 const sessions = new Map<string, SessionInstance>();
@@ -91,7 +92,6 @@ export function getSessionSocket(sessionId: string): WASocket | undefined {
   return sessions.get(sessionId)?.sock;
 }
 
-// --- Legacy compat ---
 export function getConnectionState(): SessionState & { sessions: SessionState[] } {
   const all = getAllSessionStates();
   const primary = all[0] ?? makeDefaultState('default', 'Bot Utama');
@@ -182,6 +182,7 @@ export async function disconnectSession(sessionId: string): Promise<void> {
   const inst = sessions.get(sessionId);
   if (!inst) throw new Error(`Session ${sessionId} tidak ditemukan.`);
 
+  inst.manualDisconnect = true;
   clearSessionRestart(inst);
 
   if (inst.sock) {
@@ -205,6 +206,7 @@ export async function logoutSession(sessionId: string): Promise<void> {
   const inst = sessions.get(sessionId);
   if (!inst) throw new Error(`Session ${sessionId} tidak ditemukan.`);
 
+  inst.manualDisconnect = true;
   clearSessionRestart(inst);
 
   if (inst.sock) {
@@ -239,15 +241,18 @@ export async function deleteSession(sessionId: string): Promise<void> {
 async function resetLoginSession(sessionId: string, message: string): Promise<void> {
   const inst = sessions.get(sessionId);
 
-  if (inst?.sock) {
-    const previousSock = inst.sock;
-    inst.sock = undefined;
-    previousSock.end(new Error(message));
-  }
-
   if (inst) {
+    inst.manualDisconnect = true;
+
+    if (inst.sock) {
+      const previousSock = inst.sock;
+      inst.sock = undefined;
+      previousSock.end(new Error(message));
+    }
+
     clearSessionRestart(inst);
     inst.restartAttempt = 0;
+    inst.manualDisconnect = false;
   }
 
   await rm(authDir(sessionId), { recursive: true, force: true });
@@ -276,7 +281,7 @@ function clearSessionRestart(inst: SessionInstance): void {
 }
 
 function scheduleRestart(inst: SessionInstance, reason: string, statusCode?: number): void {
-  if (inst.restartTimer || inst.isStarting) return;
+  if (inst.restartTimer || inst.isStarting || inst.manualDisconnect) return;
 
   inst.restartAttempt += 1;
   const delayMs = Math.min(30_000, 2_000 * inst.restartAttempt);
@@ -311,12 +316,14 @@ export async function startSession(sessionId: string, label: string): Promise<vo
       state: makeDefaultState(sessionId, label),
       isStarting: false,
       restartAttempt: 0,
-      restartTimer: undefined
+      restartTimer: undefined,
+      manualDisconnect: false
     };
     sessions.set(sessionId, inst);
   }
 
   inst.isStarting = true;
+  inst.manualDisconnect = false;
   clearSessionRestart(inst);
   addRuntimeLog('info', 'bot', `Bot [${sessionId}] mulai dinyalakan`);
   updateState(inst, {
@@ -368,6 +375,7 @@ export async function startSession(sessionId: string, label: string): Promise<vo
 
       if (connection === 'open') {
         inst!.restartAttempt = 0;
+        inst!.manualDisconnect = false;
         clearSessionRestart(inst!);
         updateState(inst!, {
           status: 'open',
@@ -410,7 +418,9 @@ export async function startSession(sessionId: string, label: string): Promise<vo
           statusCode, error: errorMessage
         });
 
-        scheduleRestart(inst!, errorMessage ?? 'connection closed', statusCode);
+        if (!inst!.manualDisconnect) {
+          scheduleRestart(inst!, errorMessage ?? 'connection closed', statusCode);
+        }
       }
     });
 
@@ -431,7 +441,10 @@ export async function startSession(sessionId: string, label: string): Promise<vo
       statusCode: undefined,
       lastError: message
     });
-    scheduleRestart(inst, message);
+
+    if (!inst.manualDisconnect) {
+      scheduleRestart(inst, message);
+    }
   }
 }
 
@@ -445,7 +458,6 @@ export async function startAllSessions(): Promise<void> {
   }
 }
 
-// Legacy compat
 export async function startWhatsAppBot(): Promise<void> {
   await startAllSessions();
 }

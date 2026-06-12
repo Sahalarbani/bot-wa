@@ -43,10 +43,7 @@ export const stickerCommand: BotCommand = {
 
       await ctx.sock.sendMessage(
         ctx.chatId,
-        {
-          sticker: webpBuffer,
-          mimetype: 'image/webp'
-        },
+        { sticker: webpBuffer },
         { quoted: ctx.message }
       );
     } catch {
